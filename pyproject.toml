@@ -1,0 +1,15 @@
+[project]
+name = "human-approval-openfeature"
+version = "0.1.0"
+description = "Human approval for an AI agent's payments: an OpenFeature flag sets the limit, span links join the traces"
+requires-python = ">=3.13"
+dependencies = [
+  "openfeature-sdk==0.11.0",
+  "openfeature-provider-flagd==0.6.1",
+  "openfeature-hooks-opentelemetry==0.3.1",
+  "opentelemetry-sdk==1.46.1",
+  "opentelemetry-exporter-otlp-proto-http==1.46.1",
+]
+
+[tool.uv]
+package = false
