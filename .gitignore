@@ -2,6 +2,4 @@
 __pycache__/
 *.pyc
 .env
-outputs/
-held_actions.db
 .flags.bak

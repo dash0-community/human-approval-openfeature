@@ -12,78 +12,102 @@
 The companion project for Dash0's guide
 [Human-in-the-Loop AI Agents with OpenFeature and Span Links](https://www.dash0.com/guides/human-in-the-loop-ai-agents-openfeature-span-links?utm_source=github&utm_medium=demo-repo&utm_campaign=human-approval-openfeature).
 
-A payments agent proposes payments. Whether a person has to approve one is not
-decided in the agent's code: the platform team owns the approval limit as the
+Two [Google ADK](https://google.github.io/adk-docs/) agents settle insurance
+claims. `claims_agent` hands each payment to `payments_agent` over the
+[Agent2Agent protocol (A2A)](https://a2a-protocol.org/latest/specification/).
+Whether a person has to approve a payment isn't decided in the agent's code:
+the platform team owns the approval limit as the
 [OpenFeature](https://openfeature.dev/) flag `payment-approval-limit`, served
-by [flagd](https://flagd.dev/). The agent asks for the limit before every
-payment, pays anything within it, and holds anything over it for review. If
-flagd can't answer, the limit is 0 and every payment waits for a person.
+by [flagd](https://flagd.dev/). `payments_agent` asks for the limit before
+every payment. Anything over it waits for a person through ADK's tool
+confirmation, which keeps the A2A task in `input-required` until a reviewer
+answers. If flagd can't answer, the limit is 0 and every payment waits.
 
-Each step is its own trace: the proposal, the reviewer's approval and the
-execution. [Span links](https://opentelemetry.io/docs/concepts/signals/traces/#span-links)
-tie them together, and the OpenFeature
+The OpenFeature
 [OpenTelemetry hook](https://github.com/open-feature/python-sdk-contrib/tree/main/hooks/openfeature-hooks-opentelemetry)
-records each flag evaluation on the proposal span.
+records each flag evaluation on ADK's tool span, a2a-sdk's
+[OpenTelemetry plugin](https://github.com/a2aproject/a2a-python/tree/main/src/a2a/plugins/otel)
+traces the A2A calls, and
+[span links](https://opentelemetry.io/docs/concepts/signals/traces/#span-links)
+tie the reviewer's trace back to the trace that held the payment.
 
 <!-- demo:start -->
 
 ```text
-payments-agent ──OpenFeature──> flagd   (payment-approval-limit: 0 | 6000 | 10000)
-      │
-      ├─ amount <= limit ──> paid
-      └─ amount >  limit ──> held ──> review-ui (approve) ──> payments-executor
+claims_agent --A2A--> payments_agent --OpenFeature--> flagd (payment-approval-limit)
+                           |
+                           +-- within the limit: paid
+                           +-- over the limit: task input-required
+                                     ^
+review_ui (a person) --A2A-----------+  approve: ADK runs pay_claim again, paid
 ```
 
 ## Versions
 
 | Component | Version |
 |---|---|
+| `google-adk` | 2.16.1 |
+| `a2a-sdk` (`http-server` and `telemetry` extras) | 1.4.1 |
+| `anthropic` | 2.21.0 |
 | `openfeature-sdk` | 0.11.0 |
 | `openfeature-provider-flagd` (RPC resolver) | 0.6.1 |
 | `openfeature-hooks-opentelemetry` | 0.3.1 |
-| `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http` | 1.46.1 |
+| `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-grpc` | 1.45.2 |
 | flagd (`ghcr.io/open-feature/flagd`) | v0.19.0 |
 | OpenTelemetry Collector (`otel/opentelemetry-collector-contrib`) | 0.167.0 |
+| Model | `claude-haiku-5-5` |
 
 ## Prerequisites
 
-- Python 3.13 and [uv](https://docs.astral.sh/uv/)
-- Docker or Podman. The scripts use `docker`, or `podman` when there is no `docker` on the PATH. Set `CONTAINER_CLI=podman` to pick Podman when you have both.
-- Free local ports 4318 and 8013
-
-No API key is needed. The agent is a stand-in that proposes the amount you
-give it, so the example runs without a model.
+- Docker with Docker Compose
+- An [Anthropic API key](https://console.anthropic.com/) (required: both agents run on `claude-haiku-5-5`)
+- Python 3, for `scripts/set-limit.sh`
+- Free local port 8001
 
 ## Run it
 
 ```bash
 git clone https://github.com/dash0-community/human-approval-openfeature.git
 cd human-approval-openfeature
-./scripts/start.sh
+cp .env.template .env   # then set ANTHROPIC_API_KEY
+docker compose up -d --build --wait
 ```
 
-`start.sh` starts flagd with `flags/payments.flagd.json` and a Collector that
-writes spans to `outputs/traces.jsonl`. Then propose payments:
+That starts flagd, the Collector and `payments_agent`. Hand a claim to the
+claims agent:
 
 ```bash
-uv run hitl.py propose 1450               # within the limit: paid
-uv run hitl.py propose 9200               # over the limit: held
-uv run hitl.py approve <id> alice@example.com
-uv run hitl.py execute <id>
+docker compose run --rm claims-agent "Settle claim C-1042: pay EUR 9200 to the policyholder."
 ```
 
-Change the limit the way the platform team would, without touching the agent:
+List what waits for a person, and approve it as a reviewer:
 
 ```bash
-./scripts/set-limit.sh review-all         # 0: every payment waits for a person
-./scripts/set-limit.sh standard           # 6000
-./scripts/set-limit.sh trusted            # 10000
+docker compose run --rm review-ui pending
+docker compose run --rm review-ui approve <task-id> alice@example.com
+```
+
+Change the limit the way the platform team would, without touching the agents:
+
+```bash
+./scripts/set-limit.sh review-all   # 0: every payment waits for a person
+./scripts/set-limit.sh standard     # 6000
+./scripts/set-limit.sh trusted      # 10000
 ```
 
 flagd picks up the change in about a second. To see the agent fail closed,
-stop flagd with `docker stop human-approval-flagd` and propose again.
+run `docker compose stop flagd`, and pass `--no-deps` to `docker compose run`
+so it doesn't start flagd again.
 
-To run everything and assert every outcome the guide states:
+The Collector prints every span (`docker compose logs otel-collector`) and
+writes them to `/outputs/traces.jsonl` in the `outputs` volume. To print them
+as trees:
+
+```bash
+docker compose run --rm --entrypoint python check /app/scripts/span_tree.py /outputs/traces.jsonl
+```
+
+To run every scenario in the guide and assert its outcome:
 
 ```bash
 ./scripts/verify.sh
@@ -93,24 +117,22 @@ To run everything and assert every outcome the guide states:
 
 | Path | What it is |
 |---|---|
-| `hitl.py` | Propose, approve and execute, with the flag evaluation and the span links |
+| `agents/payments_agent.py` | The A2A agent with the `pay_claim` tool: the flag evaluation, the tool confirmation and the span link |
+| `agents/claims_agent.py` | The agent that hands payments to `payments_agent` over A2A |
+| `agents/review_ui.py` | The person in the loop: lists waiting tasks and approves or rejects them over A2A |
+| `agents/telemetry.py` | OpenTelemetry setup, a2a-sdk's plugin, and `traceparent` helpers |
+| `agents/link_aware_sampler.py`, `agents/check_sampler.py` | A sampler that keeps a root span when a span it links to was kept, and its check |
 | `flags/payments.flagd.json` | The `payment-approval-limit` flag |
-| `link_aware_sampler.py`, `check_sampler.py` | A sampler that keeps a root span when a span it links to was kept, and its check |
-| `collector.yaml` | Collector config: debug exporter, and a file exporter for `outputs/traces.jsonl` |
-| `collector-dash0.yaml` | The same plus Dash0 |
-| `scripts/start.sh`, `scripts/stop.sh` | Start and remove the flagd and Collector containers |
-| `scripts/set-limit.sh` | Switch the variant `payments-agent` gets |
+| `compose.yaml`, `Dockerfile` | The stack |
+| `collector.yaml`, `collector-dash0.yaml` | Collector configs, without and with Dash0 |
+| `scripts/set-limit.sh` | Switch the variant `payments_agent` gets |
 | `scripts/check_traces.py`, `scripts/verify.sh` | The guide's claims as assertions |
 
 ## Send it to Dash0
 
-```bash
-cp .env.template .env   # then set DASH0_AUTH_TOKEN
-./scripts/start.sh
-```
-
-With `DASH0_AUTH_TOKEN` set, the Collector uses `collector-dash0.yaml` and
-sends the same spans to
+Set `DASH0_AUTH_TOKEN`, `DASH0_DATASET` and `DASH0_ENDPOINT_OTLP_GRPC` in
+`.env` and run `docker compose up -d --wait` again. The Collector then uses
+`collector-dash0.yaml` and sends the same spans to
 [Dash0](https://www.dash0.com/?utm_source=github&utm_medium=demo-repo&utm_campaign=human-approval-openfeature).
 
 No Dash0 account yet?
@@ -119,8 +141,7 @@ No Dash0 account yet?
 ## Clean up
 
 ```bash
-./scripts/stop.sh
-rm -rf outputs held_actions.db .venv
+docker compose down -v
 ```
 
 <!-- demo:end -->

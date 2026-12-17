@@ -1,0 +1,78 @@
+# Two Google ADK agents that talk over A2A, a review UI for the person in the
+# loop, flagd for the approval limit, and an OpenTelemetry Collector.
+# docker compose reads .env: ANTHROPIC_API_KEY is required, and with
+# DASH0_AUTH_TOKEN set the Collector also sends the spans to Dash0.
+name: human-approval
+
+x-agent: &agent
+  build: .
+  image: human-approval-agents
+  environment: &agent-env
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY in .env}
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    OTEL_BSP_SCHEDULE_DELAY: "500"
+    OTEL_SEMCONV_STABILITY_OPT_IN: gen_ai_latest_experimental,http
+    # Record prompts and responses on the model spans. Turn this off when they
+    # can hold sensitive data.
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: SPAN_ONLY
+    PAYMENTS_AGENT_URL: http://payments-agent:8001
+
+services:
+  flagd:
+    image: ghcr.io/open-feature/flagd:v0.19.0
+    command: ["start", "--uri", "file:/flags/payments.flagd.json"]
+    volumes:
+      - ./flags:/flags:ro
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/collector${DASH0_AUTH_TOKEN:+-dash0}.yaml"]
+    user: "0:0" # so the file exporter can write to the outputs volume
+    environment:
+      DASH0_AUTH_TOKEN: ${DASH0_AUTH_TOKEN:-}
+      DASH0_DATASET: ${DASH0_DATASET:-default}
+      DASH0_ENDPOINT_OTLP_GRPC: ${DASH0_ENDPOINT_OTLP_GRPC:-}
+    volumes:
+      - ./collector.yaml:/etc/otelcol/collector.yaml:ro
+      - ./collector-dash0.yaml:/etc/otelcol/collector-dash0.yaml:ro
+      - outputs:/outputs
+
+  payments-agent:
+    <<: *agent
+    command: ["python", "payments_agent.py"]
+    ports:
+      - "8001:8001"
+    environment:
+      <<: *agent-env
+      FLAGD_HOST: flagd
+    depends_on: [flagd, otel-collector]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8001))"]
+      interval: 2s
+      retries: 30
+
+  claims-agent:
+    <<: *agent
+    entrypoint: ["python", "claims_agent.py"]
+    profiles: [run]
+    depends_on:
+      payments-agent:
+        condition: service_healthy
+
+  review-ui:
+    <<: *agent
+    entrypoint: ["python", "review_ui.py"]
+    profiles: [run]
+    depends_on:
+      payments-agent:
+        condition: service_healthy
+
+  check:
+    <<: *agent
+    entrypoint: ["python", "/app/scripts/check_traces.py"]
+    profiles: [tools]
+    volumes:
+      - outputs:/outputs:ro
+
+volumes:
+  outputs:

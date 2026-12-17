@@ -19,7 +19,7 @@
               {
                 "var": "agent"
               },
-              "payments-agent"
+              "payments_agent"
             ]
           },
           "standard"

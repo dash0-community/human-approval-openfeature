@@ -1,20 +1,19 @@
-"""Assert on the spans the Collector wrote to outputs/traces.jsonl.
+"""Assert on the spans the Collector wrote to /outputs/traces.jsonl.
 
 Usage:
-  check_traces.py auto <request-id>          paid without review, flag said 6000
-  check_traces.py flow <request-id>          held, approved by alice, executed
-  check_traces.py lowered <request-id>       held after the platform lowered the limit
-  check_traces.py unavailable <request-id>   held because flagd was down
-  check_traces.py dangling <request-id> <held_actions.db>
+  check_traces.py auto <claim-id>          paid without review, flag said 6000
+  check_traces.py flow <claim-id>          held, approved by alice, paid in the approval's trace
+  check_traces.py lowered <claim-id>       held after the platform lowered the limit
+  check_traces.py unavailable <claim-id>   held because flagd was down
+  check_traces.py dangling <claim-id>      approved, but the proposal trace was not sampled
 
 Exits non-zero on the first mismatch.
 """
 
 import json
-import sqlite3
 import sys
 
-TRACES = "outputs/traces.jsonl"
+TRACES = "/outputs/traces.jsonl"
 
 
 def value(v: dict):
@@ -54,74 +53,80 @@ def expect(cond: bool, msg: str) -> None:
     print(f"ok   {msg}")
 
 
-def one(spans: list[dict], rid: str, name: str) -> dict:
-    found = [s for s in spans if s["name"] == name and s["attrs"].get("hitl.request.id") == rid]
+def find(spans: list[dict], claim: str, name: str, **where) -> list[dict]:
+    return [s for s in spans if s["name"] == name and s["attrs"].get("hitl.claim.id") == claim
+            and all(s["attrs"].get(k) == v for k, v in where.items())]
+
+
+def one(found: list[dict], what: str) -> dict:
     if len(found) != 1:
-        fail(f"expected exactly one '{name}' span for {rid}, found {len(found)}")
+        fail(f"expected exactly one {what}, found {len(found)}")
     return found[0]
 
 
-def flag_event(span: dict) -> dict:
-    events = [a for name, a in span["events"] if name == "feature_flag.evaluation"]
-    if len(events) != 1:
-        fail(f"expected one feature_flag.evaluation event on {span['name']}, found {len(events)}")
-    return events[0]
+def a2a_server_span(spans: list[dict], trace_id: str) -> dict:
+    return one([s for s in spans if s["trace_id"] == trace_id and s["service"] == "payments-agent"
+                and s["name"] == "SendStreamingMessage"], f"A2A server span in trace {trace_id}")
 
 
-def check_proposal(p: dict, amount: int, limit: int, outcome: str, reason: str | None,
-                   variant: str | None, flag_reason: str) -> None:
-    expect(p["service"] == "payments-agent" and p["parent"] == "", "proposal is a root span in payments-agent")
-    expect(p["attrs"].get("gen_ai.operation.name") == "execute_tool"
-           and p["attrs"].get("gen_ai.tool.name") == "propose_payment", "proposal is an execute_tool propose_payment span")
-    expect(p["attrs"].get("hitl.payment.amount") == amount, f"proposal hitl.payment.amount = {amount}")
-    expect(p["attrs"].get("hitl.approval.limit") == limit, f"proposal hitl.approval.limit = {limit}")
-    expect(p["attrs"].get("hitl.outcome") == outcome, f"proposal hitl.outcome = {outcome}")
-    expect(p["attrs"].get("hitl.hold.reason") == reason, f"proposal hitl.hold.reason = {reason}")
-    e = flag_event(p)
-    expect(e.get("feature_flag.key") == "payment-approval-limit", "flag event feature_flag.key = payment-approval-limit")
-    expect(e.get("feature_flag.result.value") == str(limit), f"flag event feature_flag.result.value = {limit}")
-    expect(e.get("feature_flag.result.reason") == flag_reason, f"flag event feature_flag.result.reason = {flag_reason}")
-    expect(e.get("feature_flag.result.variant") == variant, f"flag event feature_flag.result.variant = {variant}")
-    expect(e.get("feature_flag.provider.name") == "FlagdProvider", "flag event feature_flag.provider.name = FlagdProvider")
+def check_proposal(spans, claim, amount, limit, outcome, hold_reason, variant, reason) -> dict:
+    s = one(find(spans, claim, "execute_tool pay_claim", **{"hitl.outcome": outcome}), f"{outcome} pay_claim span")
+    a = s["attrs"]
+    expect(s["service"] == "payments-agent", "the tool span is from payments-agent")
+    expect(a.get("gen_ai.tool.name") == "pay_claim", "gen_ai.tool.name is pay_claim")
+    expect(a.get("hitl.payment.amount") == amount, f"hitl.payment.amount is {amount}")
+    expect(a.get("hitl.approval.limit") == limit, f"hitl.approval.limit is {limit}")
+    expect(a.get("hitl.hold.reason") == hold_reason, f"hitl.hold.reason is {hold_reason}")
+    events = dict(s["events"])
+    expect("feature_flag.evaluation" in events, "the span has a feature_flag.evaluation event")
+    e = events["feature_flag.evaluation"]
+    expect(e.get("feature_flag.key") == "payment-approval-limit", "the event names payment-approval-limit")
+    expect(e.get("feature_flag.result.variant") == variant, f"the variant is {variant}")
+    expect(e.get("feature_flag.result.reason") == reason, f"the reason is {reason}")
+    if reason == "error":
+        expect(bool(e.get("error.type")), "the event carries error.type")
+        expect("exception" in events, "the span has an exception event")
+    server = a2a_server_span(spans, s["trace_id"])
+    expect(bool(server["attrs"].get("a2a.task.id")), "the trace has the A2A server span with a2a.task.id")
+    client = [c for c in spans if c["trace_id"] == s["trace_id"] and c["service"] == "claims-agent"
+              and c["name"] == "SendStreamingMessage"]
+    expect(len(client) == 1, "claims-agent's A2A client span is in the same trace")
+    return s
 
 
-def check_flow(spans: list[dict], rid: str) -> None:
-    p, a, e = (one(spans, rid, n) for n in ("execute_tool propose_payment", "approve payment", "execute payment"))
-    check_proposal(p, 9200, 6000, "held", "amount_over_limit", "standard", "targeting_match")
-    expect(len({p["trace_id"], a["trace_id"], e["trace_id"]}) == 3, "proposal, approval and execution are three traces")
-    expect(a["parent"] == "" and e["parent"] == "", "approval and execution are root spans")
-    expect((a["service"], e["service"]) == ("review-ui", "payments-executor"), "services are review-ui, payments-executor")
-    expect(p["links"] == [], "proposal has no links")
-    expect(a["attrs"].get("user.id") == "alice@example.com", "approval user.id = alice@example.com")
-    expect(isinstance(a["attrs"].get("hitl.wait.duration"), float), "approval hitl.wait.duration is a double")
-    expect(a["links"] == [(p["trace_id"], p["span_id"], "proposal")], "approval links to the proposal, type proposal")
-    expect(e["links"] == [(p["trace_id"], p["span_id"], "proposal"), (a["trace_id"], a["span_id"], "approval")],
-           "execution links to the proposal and the approval")
-
-
-def check_dangling(spans: list[dict], rid: str, db: str) -> None:
-    expect(not [s for s in spans if s["name"] == "execute_tool propose_payment" and s["attrs"].get("hitl.request.id") == rid],
-           "the always_off proposal never reached the Collector")
-    a = one(spans, rid, "approve payment")
-    row = sqlite3.connect(db).execute(
-        "SELECT proposal_trace_id, proposal_span_id, proposal_trace_flags, approval_trace_flags"
-        " FROM held_actions WHERE id = ?", (rid,)).fetchone()
-    expect(a["links"] == [(row[0], row[1], "proposal")], "approval links to the stored proposal span")
-    expect(not any(s["trace_id"] == row[0] for s in spans), "no span at all in the proposal's trace")
-    expect((row[2], row[3]) == (2, 3), "stored flags: proposal 2 (not sampled), approval 3 (sampled)")
+def main() -> None:
+    mode, claim = sys.argv[1], sys.argv[2]
+    spans = load()
+    if mode == "auto":
+        check_proposal(spans, claim, 1450, 6000, "auto_approved", None, "standard", "targeting_match")
+    elif mode == "lowered":
+        check_proposal(spans, claim, 1450, 0, "held", "amount_over_limit", "review-all", "targeting_match")
+    elif mode == "unavailable":
+        check_proposal(spans, claim, 1450, 0, "held", "limit_unavailable", None, "error")
+    elif mode == "flow":
+        held = check_proposal(spans, claim, 9200, 6000, "held", "amount_over_limit", "standard", "targeting_match")
+        task_id = a2a_server_span(spans, held["trace_id"])["attrs"]["a2a.task.id"]
+        approval = one(find(spans, claim, "approve payment"), "approve payment span")
+        expect(approval["service"] == "review-ui", "the approval span is from review-ui")
+        expect(approval["parent"] == "", "the approval span is a root span")
+        expect(approval["trace_id"] != held["trace_id"], "the approval is a separate trace")
+        expect(approval["attrs"].get("user.id") == "alice@example.com", "user.id is alice@example.com")
+        expect(approval["links"] == [(held["trace_id"], held["span_id"], "proposal")],
+               "the approval links to the held span with hitl.link.type=proposal")
+        resumed = a2a_server_span(spans, approval["trace_id"])
+        expect(resumed["attrs"].get("a2a.task.id") == task_id, "the approval resumes the same A2A task")
+        paid = one(find(spans, claim, "execute_tool pay_claim", **{"hitl.outcome": "executed"}), "executed pay_claim span")
+        expect(paid["trace_id"] == approval["trace_id"], "the payment runs in the approval's trace")
+        expect(paid["links"] == [(held["trace_id"], held["span_id"], "proposal")],
+               "the payment links to the held span with hitl.link.type=proposal")
+    elif mode == "dangling":
+        expect(not find(spans, claim, "execute_tool pay_claim", **{"hitl.outcome": "held"}), "the held span was not exported")
+        approval = one(find(spans, claim, "approve payment"), "approve payment span")
+        (trace_id, _, _), = approval["links"]
+        expect(all(s["trace_id"] != trace_id for s in spans), "the approval's link points at a trace that never arrived")
+    else:
+        fail(f"unknown mode {mode}")
 
 
 if __name__ == "__main__":
-    mode, rid, *rest = sys.argv[1:]
-    spans = load()
-    proposal = lambda: one(spans, rid, "execute_tool propose_payment")  # noqa: E731
-    {
-        "auto": lambda: check_proposal(proposal(), 1450, 6000, "auto_approved", None, "standard", "targeting_match"),
-        "flow": lambda: check_flow(spans, rid),
-        "lowered": lambda: check_proposal(proposal(), 1450, 0, "held", "amount_over_limit", "review-all", "targeting_match"),
-        "unavailable": lambda: (
-            check_proposal(proposal(), 1450, 0, "held", "limit_unavailable", None, "error"),
-            expect(any(n == "exception" for n, _ in proposal()["events"]), "proposal records the flagd error as an exception"),
-        ),
-        "dangling": lambda: check_dangling(spans, rid, rest[0]),
-    }[mode]()
+    main()

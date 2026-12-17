@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Changes the payment-approval-limit variant that payments-agent gets:
+# Changes the payment-approval-limit variant that payments_agent gets:
 # review-all (0), standard (6000) or trusted (10000). flagd picks up the
 # change within a few seconds. Nothing in the agent restarts or redeploys.
 set -euo pipefail
@@ -16,5 +16,5 @@ flag["targeting"]["if"][1] = sys.argv[1]
 with open(path, "w") as f:
     json.dump(flags, f, indent=2)
     f.write("\n")
-print(f"payments-agent now gets {sys.argv[1]} ({flag['variants'][sys.argv[1]]})")
+print(f"payments_agent now gets {sys.argv[1]} ({flag['variants'][sys.argv[1]]})")
 PY

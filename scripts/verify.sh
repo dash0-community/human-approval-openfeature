@@ -1,70 +1,58 @@
 #!/usr/bin/env bash
-# Runs every step the guide shows against fresh flagd and Collector containers
-# and asserts each outcome. Exits non-zero on the first mismatch.
+# Runs every step the guide shows against a fresh Compose stack and asserts
+# each outcome on the exported spans. Exits non-zero on the first mismatch.
+# Needs ANTHROPIC_API_KEY in .env: both agents run on claude-haiku-5-5.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-CLI=${CONTAINER_CLI:-$(command -v docker || command -v podman || true)}
-[[ -n "$CLI" ]] || { echo "Neither docker nor podman is on the PATH" >&2; exit 1; }
 cp flags/payments.flagd.json .flags.bak
-cleanup() { mv -f .flags.bak flags/payments.flagd.json; scripts/stop.sh; }
+cleanup() { mv -f .flags.bak flags/payments.flagd.json; docker compose down -v >/dev/null 2>&1; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 step() { echo; echo "== $1"; }
-run() { uv run --quiet hitl.py "$@"; }
-check() { sleep 2; uv run --quiet python scripts/check_traces.py "$@" || exit 1; }  # 2 s: let the Collector flush
-id_of() { [[ "$1" =~ ^([0-9a-f]{8}): ]] && echo "${BASH_REMATCH[1]}"; }
+run() { docker compose run --rm -q --no-deps "$@" 2>&1 | grep -v "context_cache_config"; }
+claim() { run claims-agent "Settle claim $1: pay EUR $2 to the policyholder."; }
+check() { sleep 3; run check "$@" || exit 1; }  # 3 s: let the services and the Collector flush
+task_for() { run review-ui pending | awk -v c="claim $1 " 'index($0, c) {print $1}'; }
 
-rm -f held_actions.db
-scripts/start.sh || fail "flagd and the Collector did not start"
-unset OTEL_TRACES_SAMPLER OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_HEADERS
+docker compose down -v >/dev/null 2>&1
+docker compose build -q || fail "the image did not build"
+docker compose up -d --wait >/dev/null 2>&1 || fail "the stack did not start"
 
 step "Within the limit"
-out=$(run propose 1450); echo "$out"
-[[ "$out" == *": EUR 1450 is within the limit of 6000, paid without review" ]] || fail "unexpected propose output"
-check auto "$(id_of "$out")"
+claim C-1001 1450
+check auto C-1001
 
-step "Over the limit: held, approved, executed"
-out=$(run propose 9200); echo "$out"
-[[ "$out" == *": EUR 9200 is over the limit of 6000, held for review" ]] || fail "unexpected propose output"
-ID=$(id_of "$out")
-out=$(run approve "$ID" alice@example.com); echo "$out"
-[[ "$out" == "$ID: approved by alice@example.com" ]] || fail "unexpected approve output"
-out=$(run execute "$ID"); echo "$out"
-[[ "$out" == "$ID: executed" ]] || fail "unexpected execute output"
-check flow "$ID"
+step "Over the limit: held, approved, paid"
+claim C-1002 9200
+task=$(task_for C-1002); [[ -n "$task" ]] || fail "no task waits for approval of C-1002"
+run review-ui approve "$task" alice@example.com
+check flow C-1002
 
 step "The platform lowers the limit"
 scripts/set-limit.sh review-all
-for _ in $(seq 15); do
-  out=$(run propose 1450)
-  [[ "$out" == *held* ]] && break
-  sleep 1
-done
-echo "$out"
-[[ "$out" == *": EUR 1450 is over the limit of 0, held for review" ]] || fail "the lowered limit never reached the agent"
-check lowered "$(id_of "$out")"
+sleep 3
+claim C-1003 1450
+check lowered C-1003
 scripts/set-limit.sh standard
 
 step "flagd is down"
-"$CLI" stop human-approval-flagd >/dev/null
-out=$(run propose 1450); echo "$out"
-[[ "$out" == *": no approval limit from flagd, EUR 1450 held for review" ]] || fail "the agent did not fail closed"
-check unavailable "$(id_of "$out")"
-"$CLI" start human-approval-flagd >/dev/null
+docker compose stop flagd >/dev/null 2>&1
+claim C-1004 1450
+check unavailable C-1004
+docker compose start flagd >/dev/null 2>&1
 
 step "Dangling link: the proposal is not sampled"
-sleep 2
-out=$(OTEL_TRACES_SAMPLER=always_off run propose 12000); echo "$out"
-[[ "$out" == *": EUR 12000 is over the limit of 6000, held for review" ]] || fail "unexpected propose output"
-ID2=$(id_of "$out")
-out=$(run approve "$ID2" bob@example.com); echo "$out"
-check dangling "$ID2" held_actions.db
+sleep 3
+run -e OTEL_TRACES_SAMPLER=always_off claims-agent "Settle claim C-1005: pay EUR 12000 to the policyholder."
+task=$(task_for C-1005); [[ -n "$task" ]] || fail "no task waits for approval of C-1005"
+run review-ui approve "$task" bob@example.com
+check dangling C-1005
 
 step "LinkAwareSampler"
 expected="links= at start, proposal flags 3: sampled=True
 links= at start, proposal flags 2: sampled=False
 add_link() after start, proposal flags 3: sampled=False"
-actual=$(uv run --quiet python check_sampler.py); echo "$actual"
+actual=$(run --entrypoint python check check_sampler.py); echo "$actual"
 [[ "$actual" == "$expected" ]] || fail "sampler output differs from the guide"
 
 echo
