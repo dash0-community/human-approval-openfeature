@@ -12,7 +12,8 @@ step() { echo; echo "== $1"; }
 run() { docker compose run --rm -q --no-deps "$@" 2>&1 | grep -v "context_cache_config"; }
 claim() { run claims-agent "Settle claim $1: pay EUR $2 to the policyholder."; }
 check() { sleep 3; run check "$@" || exit 1; }  # 3 s: let the services and the Collector flush
-task_for() { run review-ui pending | awk -v c="claim $1 " 'index($0, c) {print $1}'; }
+# Strip ANSI escapes first: some runtimes (Podman's compose wrapper) prefix stdout with a reset code.
+task_for() { run review-ui pending | sed $'s/\x1b\\[[0-9;]*m//g' | awk -v c="claim $1 " 'index($0, c) {print $1}'; }
 
 docker compose down -v >/dev/null 2>&1
 docker compose build -q || fail "the image did not build"
@@ -40,9 +41,13 @@ docker compose stop flagd >/dev/null 2>&1
 claim C-1004 1450
 check unavailable C-1004
 docker compose start flagd >/dev/null 2>&1
+# The RPC provider reconnects on its own schedule. Restart the agent so the next
+# claim is evaluated against flagd (set_provider_and_wait blocks until it's ready),
+# not held as limit_unavailable.
+docker compose restart payments-agent >/dev/null 2>&1
+docker compose up -d --wait payments-agent >/dev/null 2>&1 || fail "payments-agent did not come back"
 
 step "Dangling link: the proposal is not sampled"
-sleep 3
 run -e OTEL_TRACES_SAMPLER=always_off claims-agent "Settle claim C-1005: pay EUR 12000 to the policyholder."
 task=$(task_for C-1005); [[ -n "$task" ]] || fail "no task waits for approval of C-1005"
 run review-ui approve "$task" bob@example.com
