@@ -61,6 +61,10 @@ def pay_claim(claim_id: str, amount: int, tool_context: ToolContext) -> dict:
     span = trace.get_current_span()  # ADK's execute_tool pay_claim span
     span.set_attributes({"hitl.claim.id": claim_id, "hitl.payment.amount": amount,
                          "hitl.payment.currency": CURRENCY})
+    if amount < 1:
+        # The model fills in amount, so check it before any limit applies.
+        span.set_attribute("hitl.outcome", "refused")
+        return {"status": "refused", "reason": "amount must be at least 1"}
 
     confirmation = tool_context.tool_confirmation
     if confirmation is None:
